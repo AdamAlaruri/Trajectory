@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trajectory</title>
+<style>
+  :root { color-scheme: light; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 920px; margin: 0 auto; padding: 24px 16px; color: #1c1c1c; background: #fff; }
+  h1 { margin: 0; font-size: 26px; }
+  h2 { font-size: 17px; margin: 28px 0 8px; }
+  form, .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 12px 0; }
+  input, select, button { font: inherit; padding: 6px 10px; }
+  input[type=range] { padding: 0; vertical-align: middle; }
+  input[name=ticker] { width: 9em; text-transform: uppercase; }
+  canvas { display: block; width: 100%; }
+  canvas.surface { height: 520px; border: 1px solid #ddd; border-radius: 6px; }
+  canvas.surface:focus { border-color: #2a788e; outline: none; }
+  #fan { height: 340px; touch-action: pan-y; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 6px 8px; border-bottom: 1px solid #ddd; text-align: right; white-space: nowrap; }
+  .note { color: #555; font-size: 13px; }
+  #status.error, #warnings { color: #b00020; }
+  @media (max-width: 560px) { canvas.surface { height: 380px; } }
+</style>
+</head>
+<body>
+<h1>Trajectory</h1>
+<p class="note">How far a price could plausibly move over the next 5 to 63 trading days. It forecasts the range, not the direction, and is not investment advice.</p>
+
+<form id="form">
+  <label>Ticker <input name="ticker" value="SPY" required maxlength="16"></label>
+  <label>Drift
+    <select name="drift">
+      <option value="zero">zero</option>
+      <option value="sample">historical average</option>
+    </select>
+  </label>
+  <label><input type="checkbox" name="refresh"> download again</label>
+  <button>Forecast</button>
+</form>
+<p id="status" role="status"></p>
+
+<div id="result" hidden>
+  <p id="summary"></p>
+  <p id="warnings"></p>
+  <canvas id="fan" role="img" aria-label="Recent prices and forecast ranges; the numbers are in the table below"></canvas>
+  <h2>Price ranges</h2>
+  <div class="scroll"><table id="ranges"></table></div>
+  <p class="note">Each column is a percentile: 5% of simulated outcomes end below the 5% price.</p>
+
+  <h2>Forecast density in 3D</h2>
+  <div class="controls" data-for="surface"></div>
+  <canvas id="surface" class="surface" aria-label="Rotatable 3D surface of the forecast density"></canvas>
+  <p class="note">Drag to rotate. Click, then scroll to zoom (or pinch). Hover for values. Double-click to reset. Keyboard: arrows, + and −, 0.</p>
+
+  <h2>Has this worked before?</h2>
+  <p><button id="test">Run backtest</button> <span class="note">Takes a couple of minutes on long histories.</span></p>
+  <div class="scroll"><table id="backtest"></table></div>
+  <p class="note" id="explain" hidden>Each forecast uses only data available at the time. Each tail should be hit about 5% of the time. A positive score edge means the model gave what happened a higher probability than a bell curve using the past year's volatility; an edge within 2 standard errors of zero shows nothing.</p>
+</div>
+
+<h2>Textbook model in 3D</h2>
+<p class="note">A plain bell curve with constant volatility (the original chart). It uses no price data. Move the sliders to see how the shape changes.</p>
+<div class="controls">
+  <label>Volatility <input type="range" id="sigma" min="5" max="100" value="40"> <output id="sigmaOut"></output></label>
+  <label>Drift <input type="range" id="mu" min="-50" max="50" value="0"> <output id="muOut"></output></label>
+</div>
+<div class="controls" data-for="model"></div>
+<canvas id="model" class="surface" aria-label="Rotatable 3D surface of the bell-curve model"></canvas>
+
+<script src="/charts.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const money = v => v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const percent = v => (100 * v).toFixed(1) + "%";
+const signed = v => (v >= 0 ? "+" : "") + percent(v);
+let current = null;
+let last = null;
+let request = 0;
+
+const titles = { xTitle: "Trading days ahead", yTitle: "Log return" };
+const describe = (h, x, z) => [`${h} trading days ahead`, `log return ${x.toFixed(3)} (${signed(Math.expm1(x))})`,
+                               `density ${z.toFixed(2)}`];
+const fan = new FanChart($("fan"), money);
+const surface = new Surface3D($("surface"), { ...titles,
+  describe: (h, x, z) => [...describe(h, x, z), `price ${money(last * Math.exp(x))}`] });
+const model = new Surface3D($("model"), { ...titles, describe });
+
+for (const [name, chart] of [["surface", surface], ["model", model]]) {
+  const bar = document.querySelector(`[data-for=${name}]`);
+  for (const [label, action] of [
+    ["Reset view", () => chart.setView(HOME)],
+    ["From above", () => chart.setView({ azimuth: 0, elevation: 90, zoom: 1 })],
+    ["By horizon", () => chart.setView({ azimuth: 0, elevation: 8, zoom: 1 })],
+    ["Zoom in", () => chart.scale(1.25)],
+    ["Zoom out", () => chart.scale(0.8)],
+  ]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", action);
+    bar.append(button);
+  }
+}
+
+// Same formula and grid as density.py.
+const HORIZONS = Array.from({ length: 30 }, (_, i) => 5 + 2 * i);
+const RETURNS = Array.from({ length: 41 }, (_, j) => Number((-0.45 + 0.0225 * j).toFixed(4)));
+function drawModel() {
+  const sigma = $("sigma").value / 100, mu = $("mu").value / 100;
+  $("sigmaOut").textContent = `${$("sigma").value}% a year`;
+  $("muOut").textContent = `${$("mu").value}% a year`;
+  model.setData(HORIZONS, RETURNS, HORIZONS.map(h => {
+    const t = h / 252, variance = sigma * sigma * t;
+    return RETURNS.map(x => Math.exp(-((x - mu * t) ** 2) / (2 * variance)) / Math.sqrt(2 * Math.PI * variance));
+  }));
+}
+$("sigma").addEventListener("input", drawModel);
+$("mu").addEventListener("input", drawModel);
+drawModel();
+
+function say(text, isError) {
+  $("status").textContent = text;
+  $("status").className = isError ? "error" : "";
+}
+
+function fill(table, head, rows) {
+  table.replaceChildren();
+  for (const [cells, tag] of [[head, "th"], ...rows.map(r => [r, "td"])]) {
+    const tr = table.insertRow();
+    for (const text of cells) {
+      const cell = document.createElement(tag);
+      cell.textContent = text;
+      tr.append(cell);
+    }
+  }
+}
+
+async function get(path, params) {
+  let response, body;
+  try {
+    response = await fetch(path + "?" + new URLSearchParams(params));
+    body = await response.json();
+  } catch {
+    throw new Error("No answer from the app. Is python app.py still running?");
+  }
+  if (!response.ok) throw new Error(body.error);
+  return body;
+}
+
+$("form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const form = new FormData(event.target);
+  const params = { ticker: form.get("ticker"), drift: form.get("drift") };
+  const mine = ++request;
+  $("result").hidden = true;
+  say("Downloading and fitting…");
+  try {
+    const d = await get("/api/forecast", { ...params, refresh: form.get("refresh") ? "1" : "0" });
+    if (mine !== request) return;
+    current = params;
+    last = d.last;
+    $("summary").textContent =
+      `${d.ticker}: last close ${money(d.last)} on ${d.date}. ` +
+      `Volatility now ${percent(d.volNow)} a year, ` +
+      (d.volLong === null ? "long-run level not pinned down by this history. " : `long-run ${percent(d.volLong)}. `) +
+      `Fitted on ${d.count.toLocaleString("en-US")} closes since ${d.first}.`;
+    $("warnings").textContent = d.warnings.join(" ");
+    fill($("ranges"), ["Days ahead", ...d.quantiles.map(q => Math.round(100 * q) + "%")],
+         d.table.map(r => [r.days, ...r.prices.map(money)]));
+    $("backtest").replaceChildren();
+    $("explain").hidden = true;
+    $("test").disabled = false;
+    $("result").hidden = false;
+    fan.setData(d.history, d.fan);
+    surface.setData(d.surface.horizons, d.surface.returns, d.surface.density);
+    say("");
+  } catch (err) {
+    if (mine === request) say(err.message, true);
+  }
+});
+
+$("test").addEventListener("click", async () => {
+  const mine = request;
+  $("test").disabled = true;
+  say("Running backtest…");
+  try {
+    const d = await get("/api/backtest", current);
+    if (mine !== request) return;
+    fill($("backtest"),
+         ["Days ahead", "Windows", "Below / above (model)", "Below / above (bell curve)", "Score edge ± s.e."],
+         d.results.map(r => [r.h, r.n,
+           `${percent(r.model_below)} / ${percent(r.model_above)}`,
+           `${percent(r.base_below)} / ${percent(r.base_above)}`,
+           `${r.edge >= 0 ? "+" : ""}${r.edge.toFixed(3)} ± ${r.edge_se === null ? "n/a" : r.edge_se.toFixed(3)}`]));
+    $("explain").hidden = false;
+    say("");
+  } catch (err) {
+    if (mine === request) { say(err.message, true); $("test").disabled = false; }
+  }
+});
+</script>
+</body>
+</html>

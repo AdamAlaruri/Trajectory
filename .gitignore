@@ -1,0 +1,5 @@
+# downloaded price data
+data/
+*.tmp
+__pycache__/
+*_forecast.pdf
